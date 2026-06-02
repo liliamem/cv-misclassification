@@ -1,0 +1,423 @@
+#' @description This script matches manually processed camera trap image data
+#' with computer vision (CV) image labels, examines misclassifications, 
+#' and fits logistic regression models to assess CV performance when labeling 
+#' species ID and counts. 
+#' @author Lilia Membrino
+#' @input manually reviewed image data
+#' @input CV reviewed image data from Wildlife Insights
+
+#1. Identify user and load corresponding working directories --------------
+if(Sys.info()['user'] == 'lilia') {
+  source("C:/Users/lilia/OneDrive - The University of Montana/QMont_Files/mywd.R")
+}
+
+#2. Load data ------------------------------------------------------------
+library(readr)
+library(dplyr)
+
+# CV data
+load(paste0(dir_data, "/wi_images_2024.RData"))
+
+# Manual image data
+img_103 <- read.csv(paste0(dir_data, "/HD103_ImageData.csv"))
+img_100 <- read.csv(paste0(dir_data, "/HD100_ImageData.csv"))
+img_122 <- read.csv(paste0(dir_data, "/HD122_ImageData.csv"))
+load(paste0(dir_data, "/transformed_img_data.RData")) 
+
+# Add source labels
+img_new$source <- "img_new"
+img_103$source <- "img_103"
+img_100$source <- "img_100"
+img_122$source <- "img_122"
+
+# Merge manual data
+img_all <- rbind.data.frame(img_new, img_103, img_100, img_122)
+
+# Examine duplicated images
+sum(duplicated(img_all$File))
+
+# Keep only one duplicate, preference for images from img_103, img_100, 
+# or img_122 datasets
+img_all <- img_all %>% mutate(File_noext = sub("\\..*", "", File))
+
+#img_new sorted last, so is not kept if there are images from other sources
+img_all <- img_all %>%
+  arrange(File_noext, source == "img_new") %>% 
+  distinct(File_noext, .keep_all = TRUE) 
+
+# Make a count_total column
+img_all <- img_all %>%
+  mutate(count_total = rowSums(select(., contains("count_")), na.rm = TRUE))
+
+# Make first_radius, second_radius, third_radius columns
+# 1 if animal in that radius, 0 if not
+img_all$first_radius <- img_all$mcount_first + img_all$fcount_first + 
+  img_all$usex_count_first + img_all$jcount_first + img_all$uage_count_first 
+img_all$first_radius <- ifelse(img_all$first_radius > 0, 1, 0)
+
+img_all$second_radius <- img_all$mcount_second + img_all$fcount_second + 
+  img_all$usex_count_second + img_all$jcount_second + img_all$uage_count_second
+img_all$second_radius <- ifelse(img_all$second_radius > 0, 1, 0)
+
+img_all$third_radius <- img_all$mcount_third + 
+  img_all$fcount_third + img_all$usex_count_third + img_all$jcount_third + 
+  img_all$uage_count_third
+img_all$third_radius <- ifelse(img_all$third_radius > 0, 1, 0)
+
+#3. Match CV and manual species labels ---------------------------
+
+# Add CV common_name to img_all
+img_all <- img_all %>%
+  left_join(
+    combined_data %>% select(filename, common_name), 
+    by = c("File_noext" = "filename") 
+  ) %>%
+  rename(cv_common_name = common_name)
+
+
+# Make new CV labels column that matches manual review species codes
+img_all$cv_species <- NA
+
+for(i in 1:nrow(img_all)) {
+  cv_name <- img_all[i,"cv_common_name"]
+  
+  if(cv_name == "Mule Deer"){
+    img_all[i,"cv_species"] <- "MD"
+  } else if(cv_name == "White-tailed Deer"){
+    img_all[i,"cv_species"] <- "WTD"
+  } else if(cv_name == "Elk"){
+    img_all[i,"cv_species"] <- "ELK"
+  }
+  
+}
+
+# Make sure these match
+table(img_all$cv_common_name)
+table(img_all$cv_species)
+
+# Species response column: do manual and cv spp labels match
+img_all$response <- ifelse(img_all$cv_species == img_all$species_name, 1, 0)
+table(img_all$response)
+
+
+
+#4. Match counts -----------------------------------------------------------
+
+cv_subset <- combined_data[which(combined_data$filename %in% 
+                                   sub("\\..*", "", img_all$File)),]
+img_all$cv_count <- NA
+
+# Count commas
+for(i in 1 : nrow(img_all)) {
+  
+  this_row <- img_all[i,]
+  this_cv <- cv_subset[which(cv_subset$filename %in% sub("\\..*",
+                                                         "",
+                                                         this_row$File)),]
+  comma_count <- lengths(regmatches(this_cv$bounding_boxes,
+                                    gregexpr(",",
+                                             this_cv$bounding_boxes)))
+  img_all$cv_count[i] <- comma_count
+}
+
+# 1 bounding box = 3 commas 
+# 2 bounding box = 3 + 4 commas
+# write a function for turning comma counts into counts of bounding box
+commaToBB <- function(x)(x + 1) / 4
+img_all$cv_count <- commaToBB(img_all$cv_count)
+img_all$cv_count <- ifelse(img_all$cv_count < 1, 0, img_all$cv_count)
+img_all$match_count <- ifelse(img_all$cv_count == img_all$count_total, 1, 0)
+
+table(img_all$cv_count)
+table(img_all$match_count)
+
+
+#5. Summarize species classification -------------------------------------
+
+# a. For every species, how many correct, how many misid?
+table(img_all$species_name, img_all$response)
+
+# b. Is CV more inclined to misid mule deer or white-tails?
+aggregate(img_all$File ~ img_all$response + img_all$species_name,
+          FUN = function(x)length(unique(x)))
+
+# c. What conditions affect CV's ability to correctly identify MD/WTD images?
+
+# light: night images are in grey scale (color_scale = 0)
+aggregate(img_all$File ~ img_all$response + img_all$color_scale,
+          FUN = function(x)length(unique(x)))
+
+# distance of animal to the camera trap
+aggregate(img_all$File ~ img_all$response + img_all$first_radius,
+          FUN = function(x)length(unique(x)))
+
+aggregate(img_all$File ~ img_all$response + img_all$second_radius,
+          FUN = function(x)length(unique(x)))
+
+aggregate(img_all$File ~ img_all$response + img_all$third_radius,
+          FUN = function(x)length(unique(x)))
+
+
+
+
+#6. Descriptive results ---------------------------------
+
+# How many images
+nrow(img_all) 
+
+# How many different deployments
+length(unique(substr(img_all$File, 1, 9)))
+
+# Species composition in images
+table(img_all$species_name)
+
+# Plotting
+# a. Number images per spp
+
+t1 <- aggregate(File ~ species_name, data = img_all, 
+                FUN = function(x)length(unique(x)))
+t1 <- t1[order(t1$File,decreasing = TRUE),]
+
+barplot(height = t1$File, names.arg = t1$species_name, col = "black", las = 1,
+        ylab = "Number of images", xlab = "Manual ID")
+
+
+# b. Number images per spp, day vs night
+
+order <- c("WTD", "MD", "DeerSpp", "ELK", "UnknownAnimal", "Moose", 
+           "BighornSheep", "NoAnimal")
+
+t2 <- aggregate(File ~ species_name + color_scale, data = img_all, 
+                FUN = function(x)length(unique(x)))
+
+t2$species_name <- factor(t2$species_name, levels = order)
+t2 <- t2[order(t2$species_name),]
+
+
+dat <- matrix(NA, nrow = 2, ncol = length(order))
+dat <- as.data.frame(dat)
+colnames(dat) <- order
+rownames(dat) <- c("0", "1")
+
+night_sub <- t2[t2$color_scale == 0, ]
+day_sub <- t2[t2$color_scale == 1, ]
+
+dat[1,] <- night_sub$File
+dat[2,] <- day_sub$File
+
+par(xpd=TRUE)
+barplot(as.matrix(dat), beside = T, ylab = "Number of images", 
+        ylim = c(0,600),
+        las = 1,
+        col = c("black", "gray"), xlab = "Manual ID")
+
+legend("right",       
+       inset=c(-0.3, 0),
+       legend = c("Night", "Day"),
+       fill = c("black", "gray"))
+
+
+# c. Number of images per spp, each radius
+t3 <- aggregate(File ~ species_name + first_radius, data = img_all, 
+                FUN = function(x)length(unique(x)), drop = F)
+t4 <- aggregate(File ~ species_name + second_radius, data = img_all, 
+                FUN = function(x)length(unique(x)), drop = F)
+t5 <- aggregate(File ~ species_name + third_radius, data = img_all, 
+                FUN = function(x)length(unique(x)), drop = F)
+
+t3$species_name <- factor(t3$species_name, levels = order)
+t3 <- t3[order(t3$species_name),]
+
+t4$species_name <- factor(t4$species_name, levels = order)
+t4 <- t4[order(t4$species_name),]
+
+t5$species_name <- factor(t5$species_name, levels = order)
+t5 <- t5[order(t5$species_name),]
+
+t3 <- t3[t3$first_radius == 1, ]
+t4 <- t4[t4$second_radius == 1, ]
+t5 <- t5[t5$third_radius == 1, ]
+
+dat2 <- matrix(NA, nrow = 3, ncol = length(order))
+
+dat2 <- as.data.frame(dat2)
+colnames(dat2) <- order
+rownames(dat2) <- c("1", "2", "3")
+
+dat2[1,] <- t3$File
+dat2[2,] <- t4$File
+dat2[3,] <- t5$File
+dat2[is.na(dat2)] <- 0
+
+dat2 <- dat2[, c("WTD", "MD", "DeerSpp", "ELK")]
+
+barplot(as.matrix(dat2), beside = T, ylab = "Number of images",
+        las= 1,
+        col = c("red3", "orange", "yellow"), xlab = "Manual ID")
+
+legend("topright",
+       legend = c("Radius 1", "Radius 2", "Radius 3"),
+       fill = c("red3", "orange", "yellow"))
+
+
+# d. Confusion matrix
+
+compare_id <- aggregate(File ~ cv_species + species_name, data = img_all,
+                        FUN = function(x)length(unique(x)))
+new_data <- expand.grid(cv_species = c("ELK","MD", "WTD"), species_name = order)
+
+compare_id_df <- left_join(new_data, compare_id, 
+                           by = c("cv_species", "species_name")) %>% 
+  mutate(File = ifelse(is.na(File), 0, File))
+
+
+confusion_mat <- matrix(NA, nrow = length(unique(compare_id_df$cv_species)), 
+                        ncol = length(unique(compare_id_df$species_name)))
+confusion_mat <- as.data.frame(confusion_mat)
+colnames(confusion_mat) <- order
+rownames(confusion_mat) <- unique(compare_id_df$cv_species)
+
+mat_elk <- compare_id_df[compare_id_df$cv == "ELK",]
+confusion_mat[1,] <- mat_elk$File
+
+mat_md <- compare_id_df[compare_id_df$cv == "MD",]
+confusion_mat[2,] <- mat_md$File
+
+mat_wtd <- compare_id_df[compare_id_df$cv == "WTD",]
+confusion_mat[3,] <- mat_wtd$File
+
+confusion_mat
+
+
+#7. Model fitting: species classification --------------------------------
+
+# logistic regression with column response as response: CV correctly id species
+# subsetted to only include non-blank images
+
+img_all_sub <- img_all[img_all$species_name != "NoAnimal",]
+
+response <- img_all_sub$response
+color_scale <- img_all_sub$color_scale
+first_radius <- img_all_sub$first_radius
+second_radius <- img_all_sub$second_radius
+third_radius <- img_all_sub$third_radius
+
+glm_sp_id <- glm(response ~ color_scale + first_radius + second_radius + 
+                   third_radius, family = "binomial")
+summary(glm_sp_id)
+
+new_data <- expand.grid(color_scale = 0:1, first_radius = 0:1, 
+                        second_radius = 0:1, third_radius = 0:1)
+
+
+# Predictions
+temp <- predict(glm_sp_id, newdata = new_data, type = "response", se.fit = T)
+new_data$p <- temp$fit
+new_data$se.fit <- temp$se.fit
+new_data$uci <- new_data$p + 1.96 * new_data$se.fit
+new_data$lci <- new_data$p - 1.96 * new_data$se.fit
+
+new_data$which_r <- new_data$first_radius + new_data$second_radius + 
+  new_data$third_radius
+
+subset <- new_data[new_data$which_r == 1,]
+subset$radius <- NA
+subset$radius <- ifelse(subset$first_radius == 1, 1, subset$radius)
+subset$radius <- ifelse(subset$second_radius == 1, 2, subset$radius)
+subset$radius <- ifelse(subset$third_radius == 1, 3, subset$radius)
+
+# Plotting
+subset$color_scale <- as.factor(subset$color_scale)
+cols <- c("black", "gray")
+
+par(mar = c(5, 7, 3, 7), xpd=TRUE)
+plot(x = subset$radius, y = subset$p, col = "black", 
+     bg = cols[subset$color_scale],
+     cex = 2,
+     pch = 21, xaxt = "n", yaxt = "n", ylim = c(0,1), xlab = "Radius", 
+     ylab = "Probability of correct CV label")
+
+axis(side = 1, at = c(1, 2, 3), labels = c("1", "2", "3"))
+axis(side = 2, at = c(0, 0.5, 1), labels = c("0", "0.5", "1"), las = 1)
+
+segments(subset$radius, subset$lci, subset$radius, subset$uci, 
+         lwd = 3,
+         col = cols[subset$color_scale])
+
+arrows(subset$radius, subset$lci, subset$radius, subset$uci, 
+       code=3, angle=90, length=0.1, 
+       lwd = 3,
+       col = cols[subset$color_scale])
+
+legend("topright", 
+       inset=c(-0.25, 0),
+       legend = c("Day", "Night"),
+       fill = c("gray", "black"))
+
+
+
+
+#8. Model fitting: counts ------------------------------------------------
+
+# logistic regression with column match_count as response: CV correctly counted
+# uses all images (blank and nonblank)
+
+match_count <- img_all$match_count
+color_scale <- img_all$color_scale
+first_radius <- img_all$first_radius
+second_radius <- img_all$second_radius
+third_radius <- img_all$third_radius
+
+glm_count <- glm(match_count ~ color_scale + first_radius + second_radius + 
+                   third_radius, family = "binomial")
+summary(glm_count)
+
+new_data <- expand.grid(color_scale = 0:1, first_radius = 0:1, 
+                        second_radius = 0:1, third_radius = 0:1)
+
+
+# Predictions
+temp <- predict(glm_count, newdata = new_data, type = "response", se.fit = T)
+new_data$p <- temp$fit
+new_data$se.fit <- temp$se.fit
+new_data$uci <- new_data$p + 1.96 * new_data$se.fit
+new_data$lci <- new_data$p - 1.96 * new_data$se.fit
+
+new_data$total_r <- new_data$first_radius + new_data$second_radius + 
+  new_data$third_radius
+
+subset <- new_data[new_data$total_r <= 1,]
+subset$radius <- NA
+subset$radius <- ifelse(subset$total_r == 0, 0, subset$radius)
+subset$radius <- ifelse(subset$first_radius == 1, 1, subset$radius)
+subset$radius <- ifelse(subset$second_radius == 1, 2, subset$radius)
+subset$radius <- ifelse(subset$third_radius == 1, 3, subset$radius)
+
+subset$color_scale <- as.factor(subset$color_scale)
+cols <- c("black", "gray")
+
+# Plotting
+plot(x = subset$radius, y = subset$p, col = "black", 
+     bg = cols[subset$color_scale],
+     cex = 2,
+     pch = 21, xaxt = "n", yaxt = "n", ylim = c(0,1), xlab = "Radius", 
+     ylab = "Probability of correct CV count")
+
+axis(side = 1, at = c(1, 2, 3), labels = c("1", "2", "3"))
+axis(side = 2, at = c(0, 0.5, 1), labels = c("0", "0.5", "1"), las = 1)
+
+segments(subset$radius, subset$lci, subset$radius, subset$uci, 
+         lwd = 3,
+         col = cols[subset$color_scale])
+
+arrows(subset$radius, subset$lci, subset$radius, subset$uci, 
+       code=3, angle=90, length=0.1, 
+       lwd = 3,
+       col = cols[subset$color_scale])
+
+par(xpd=TRUE)
+legend("topright", 
+       inset=c(-0.38, 0),
+       legend = c("Day", "Night"),
+       fill = c("gray", "black"))
+
